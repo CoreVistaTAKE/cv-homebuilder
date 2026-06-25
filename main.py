@@ -1085,6 +1085,43 @@ def pf2_any_ai_provider_ready(settings: Optional[dict] = None) -> bool:
     return pf2_ai_provider_ready(pf2_available_ai_provider(settings))
 
 
+def pf2_ai_launch_mode_requested(settings: Optional[dict] = None) -> str:
+    raw = (os.getenv("PF2_AI_LAUNCH_MODE") or pf2_text((settings or {}).get("ai_launch_mode")) or "local_fallback").lower()
+    if raw in {"connected", "external", "api", "online"}:
+        return "connected"
+    return "local_fallback"
+
+
+def pf2_text_assist_connected_enabled(settings: Optional[dict] = None) -> bool:
+    return pf2_ai_launch_mode_requested(settings) == "connected" and pf2_any_ai_provider_ready(settings)
+
+
+def pf2_ai_launch_mode_status(settings: Optional[dict] = None) -> dict:
+    settings = settings if isinstance(settings, dict) else {}
+    requested = pf2_ai_launch_mode_requested(settings)
+    key_ready = pf2_any_ai_provider_ready(settings)
+    connected_active = requested == "connected" and key_ready
+    active_mode = "connected_assist" if connected_active else "local_fallback"
+    if connected_active:
+        summary = "入力補助は、接続された文章補助を安全検査後に使います。"
+        note = "公開前に架空データで安全スモークを実行してください。"
+    elif requested == "connected":
+        summary = "入力補助は、基本の下書きで運用中です。"
+        note = "接続設定が未完了のため、外部へ送らずに作成を続けます。"
+    else:
+        summary = "入力補助は、基本の下書きで運用中です。"
+        note = "販売初期は外部へ送らず、入力欄の下書きをこのアプリ内で作ります。"
+    return {
+        "requested_mode": requested,
+        "active_mode": active_mode,
+        "key_ready": key_ready,
+        "connected_active": connected_active,
+        "provider_names_hidden_in_ui": True,
+        "user_summary": summary,
+        "user_note": note,
+    }
+
+
 PF2_API_USAGE_POINTS = [
     {
         "id": "job_seed",
@@ -1199,7 +1236,8 @@ def pf2_google_indexing_ready(publish: Optional[dict] = None) -> bool:
 def pf2_api_usage_diagnostics(settings: Optional[dict] = None, publish: Optional[dict] = None) -> dict:
     settings = settings if isinstance(settings, dict) else {}
     publish = publish if isinstance(publish, dict) else {}
-    text_ready = pf2_any_ai_provider_ready(settings)
+    launch_mode = pf2_ai_launch_mode_status(settings)
+    text_ready = pf2_text_assist_connected_enabled(settings)
     google_enabled = _google_indexing_enabled(publish)
     google_ready = pf2_google_indexing_ready(publish)
     secret_presence = pf2_api_secret_presence()
@@ -1244,6 +1282,7 @@ def pf2_api_usage_diagnostics(settings: Optional[dict] = None, publish: Optional
         "ready_external_api_count": sum(1 for row in rows if row.get("external_api") and row.get("ready")),
         "local_generation_count": sum(1 for row in rows if not row.get("external_api")),
         "secret_presence": secret_presence,
+        "launch_mode": launch_mode,
         "provider_names_hidden_in_ui": True,
     }
 
@@ -1419,13 +1458,14 @@ def pf2_run_job_seed_assist(
     call = caller or pf2_call_ai_text
     provider = pf2_available_ai_provider(settings)
     fallback_seed = pf2_local_job_seed(j)
-    if not pf2_ai_provider_ready(provider):
+    connected_enabled = pf2_text_assist_connected_enabled(settings)
+    if not connected_enabled:
         return {
             "ok": True,
             "seed": fallback_seed,
             "source": "local_fallback",
             "used_external_api": False,
-            "fallback_reason": "not_configured",
+            "fallback_reason": "not_configured" if not pf2_ai_provider_ready(provider) else "launch_mode_local",
             "message": "基本の下書きを入れました。必要に応じて文章を直してください。",
             "scan": {},
         }
@@ -1477,13 +1517,14 @@ def pf2_run_homepage_seed_assist(
     call = caller or pf2_call_ai_text
     provider = pf2_available_ai_provider(settings)
     fallback_seed = pf2_local_homepage_seed(p)
-    if not pf2_ai_provider_ready(provider):
+    connected_enabled = pf2_text_assist_connected_enabled(settings)
+    if not connected_enabled:
         return {
             "ok": True,
             "seed": fallback_seed,
             "source": "local_fallback",
             "used_external_api": False,
-            "fallback_reason": "not_configured",
+            "fallback_reason": "not_configured" if not pf2_ai_provider_ready(provider) else "launch_mode_local",
             "message": "基本の下書きを入れました。必要に応じて文章を直してください。",
             "scan": {},
         }
@@ -1833,7 +1874,8 @@ def pf2_run_field_assist(
             "pii_scan": pii_scan,
         }
     provider = pf2_available_ai_provider(settings)
-    if pf2_ai_provider_ready(provider):
+    connected_enabled = pf2_text_assist_connected_enabled(settings)
+    if connected_enabled:
         prompt = pf2_build_field_assist_prompt(project, target=target, field_key=field_key, current_value=current_value, user_note=user_note, mode=mode)
         result = call(provider, prompt, settings=settings, max_tokens=900)
         payload = pf2_json_object_from_text(result.get("text", "")) if result.get("ok") else {}
@@ -1855,7 +1897,7 @@ def pf2_run_field_assist(
                     "scan": scan,
                 }
     fallback = pf2_local_field_assist_value(project, target=target, field_key=field_key, current_value=current_value, user_note=user_note, mode=mode)
-    reason = "not_configured" if not pf2_ai_provider_ready(provider) else "safety_or_call_failed"
+    reason = "not_configured" if not pf2_ai_provider_ready(provider) else "launch_mode_local" if not connected_enabled else "safety_or_call_failed"
     return {"ok": True, "message": "入力補助で下書きを作りました", "used_external_api": False, "fallback_reason": reason, **fallback}
 
 
@@ -2589,6 +2631,7 @@ PF2_UAT_REVIEW_STEPS = [
     "3件の求人ページデモから公開用ファイルを作る",
     "求人ページ、検索向け情報、外部求人サービス向け情報、sitemap、robotsが同じZIPに入ることを確認する",
     "公開前チェックで、個人情報らしき内容と媒体掲載保証表現が止まることを確認する",
+    "販売初期の入力補助が基本の下書き運用になっていることを設定画面で確認する",
     "入力補助は未設定でも基本の下書きで止まらず、設定済みでも安全検査後にだけ反映されることを確認する",
     "接続AI/APIを使う場合は、架空データのスモークで安全な出力だけが入力欄へ反映されることを確認する",
     "公開後は外部求人サービス側の掲載・審査・検索結果表示を各媒体の管理画面で確認する",
@@ -2632,6 +2675,7 @@ def pf2_connected_api_activation_diagnostics(settings: Optional[dict] = None) ->
         os.environ["ANTHROPIC_API_KEY"] = "pf2-smoke-placeholder"
         connected_settings = dict(settings)
         connected_settings["ai_provider"] = connected_settings.get("ai_provider") or "claude"
+        connected_settings["ai_launch_mode"] = "connected"
 
         def safe_job_call(provider, prompt, *, settings=None, max_tokens=1400):
             return {
@@ -2757,6 +2801,7 @@ def pf2_sales_ready_uat_diagnostics(settings: Optional[dict] = None, publish: Op
     gate8 = pf2_gate8_demo_diagnostics()
     api_diag = pf2_api_usage_diagnostics(settings or {}, publish or {})
     connected_api_diag = pf2_connected_api_activation_diagnostics(settings or {})
+    launch_mode = pf2_ai_launch_mode_status(settings or {})
     route_checks = {
         "home": PF2_VIEW_ROUTES.get("home") == "/pf2",
         "jobs": PF2_VIEW_ROUTES.get("jobs") == "/pf2/jobs",
@@ -2823,6 +2868,12 @@ def pf2_sales_ready_uat_diagnostics(settings: Optional[dict] = None, publish: Op
             "detail": "架空データとモック応答で接続経路・安全検査・フォールバックを確認",
         },
         {
+            "id": "launch_mode_policy",
+            "label": "販売初期の入力補助運用",
+            "passed": launch_mode.get("requested_mode") == "local_fallback" and launch_mode.get("active_mode") == "local_fallback",
+            "detail": "販売初期は外部へ送らず、基本の下書きで作成を止めない",
+        },
+        {
             "id": "privacy_media_safety",
             "label": "個人情報・媒体保証表現の公開前ブロック",
             "passed": "job_description.pii" in safety_fields and "application_method.media_claim" in safety_fields,
@@ -2845,6 +2896,7 @@ def pf2_sales_ready_uat_diagnostics(settings: Optional[dict] = None, publish: Op
         "gate8": gate8,
         "api": api_diag,
         "connected_api": connected_api_diag,
+        "launch_mode": launch_mode,
         "safety_probe_fields": sorted(safety_fields),
     }
 
@@ -32406,8 +32458,9 @@ def render_pageflowai2_live_mvp(active_view: str = "home") -> None:
             with ui.element("div").classes("pf2-warning q-mt-md"):
                 ui.label(f"このパソコン内の保存先: {pf2_local_store_path()}")
                 ui.label(f"公開用ファイルの保存先: {pf2_local_export_dir()}")
-                assist_status = "文章を整える補助まで利用できます" if pf2_any_ai_provider_ready(settings) else "基本の下書きで利用できます"
-                ui.label(f"入力補助: {assist_status}")
+                launch_mode = pf2_ai_launch_mode_status(settings)
+                ui.label(f"入力補助: {launch_mode['user_summary']}")
+                ui.label(launch_mode["user_note"])
                 ui.label(f"入力補助の記録保存期間: 通常{PF2_AI_LOG_RETENTION_DAYS}日、公開準備済の求人関連記録は{PF2_AI_PUBLIC_LOG_RETENTION_DAYS}日を上限にします。")
                 ui.label("入力補助に使う秘密情報は、この画面に表示しません。")
                 ui.label("媒体への掲載・審査・検索結果表示は、各媒体側の判断です。PageFlowAI2は求人ページと公開用ファイルの作成までを担当します。")
