@@ -2590,8 +2590,164 @@ PF2_UAT_REVIEW_STEPS = [
     "求人ページ、検索向け情報、外部求人サービス向け情報、sitemap、robotsが同じZIPに入ることを確認する",
     "公開前チェックで、個人情報らしき内容と媒体掲載保証表現が止まることを確認する",
     "入力補助は未設定でも基本の下書きで止まらず、設定済みでも安全検査後にだけ反映されることを確認する",
+    "接続AI/APIを使う場合は、架空データのスモークで安全な出力だけが入力欄へ反映されることを確認する",
     "公開後は外部求人サービス側の掲載・審査・検索結果表示を各媒体の管理画面で確認する",
 ]
+
+
+def pf2_connected_api_activation_diagnostics(settings: Optional[dict] = None) -> dict:
+    """Check the connected-AI activation path without sending data externally."""
+    settings = settings if isinstance(settings, dict) else {}
+    env_keys = ["ANTHROPIC_API_KEY", "CLAUDE_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"]
+    saved = {key: os.environ.get(key) for key in env_keys}
+    sample_project = {
+        "project_id": "pf2-connected-api-smoke",
+        "project_name": "架空接続確認",
+        "data": {
+            "step1": {"company_name": "架空接続確認法人"},
+            "step2": {
+                "company_name": "架空接続確認法人",
+                "email": "contact@example.test",
+                "phone": "03-0000-0000",
+                "address": "東京都架空市サンプル町1-2-3",
+            },
+        },
+    }
+    sample_job = {
+        "job_id": "connected-api-job",
+        "title": "生活支援スタッフ",
+        "employment_type": "正社員",
+        "workplace": "東京都架空市サンプル町1-2-3",
+        "job_description": "生活支援、記録、日中活動の補助を行います。",
+        "salary_note": "月給200,000円から",
+        "working_hours": "9:00-18:00",
+        "holidays": "週休2日",
+    }
+
+    try:
+        for key in env_keys:
+            os.environ.pop(key, None)
+        fallback_result = pf2_run_job_seed_assist(sample_project, sample_job, settings=settings)
+
+        os.environ["ANTHROPIC_API_KEY"] = "pf2-smoke-placeholder"
+        connected_settings = dict(settings)
+        connected_settings["ai_provider"] = connected_settings.get("ai_provider") or "claude"
+
+        def safe_job_call(provider, prompt, *, settings=None, max_tokens=1400):
+            return {
+                "ok": True,
+                "text": json.dumps({
+                    "title": "生活支援スタッフ",
+                    "job_description": "利用者さんの日常生活を支える仕事です。",
+                    "appeal_text": "入職後は先輩に相談しながら流れを確認できます。",
+                    "day_flow": "出勤、申し送り、支援、記録、振り返りの流れです。",
+                    "ideal_candidate": "チームで落ち着いて確認しながら進めたい方を歓迎します。",
+                    "application_method": "見学や応募について問い合わせできます。",
+                }, ensure_ascii=False),
+            }
+
+        def safe_homepage_call(provider, prompt, *, settings=None, max_tokens=1400):
+            return {
+                "ok": True,
+                "text": json.dumps({
+                    "catch_copy": "地域の支援を分かりやすく伝える。",
+                    "hero_sub_catch": "会社紹介と事業内容をスマホで確認できます。",
+                    "about_title": "私たちについて",
+                    "about_body": "地域で安心して相談できる支援を大切にしています。",
+                    "services_title": "事業内容",
+                    "services_body": "生活に関わる支援をチームで行います。",
+                    "recruitment_link_label": "採用情報",
+                    "recruitment_lead": "仕事内容を確認して相談できます。",
+                }, ensure_ascii=False),
+            }
+
+        def safe_field_call(provider, prompt, *, settings=None, max_tokens=900):
+            return {
+                "ok": True,
+                "text": json.dumps({
+                    "field_key": "job_description",
+                    "value": "利用者さんの日常生活を支える仕事です。",
+                    "followup_questions": ["主な業務は何ですか"],
+                }, ensure_ascii=False),
+            }
+
+        def risky_job_call(provider, prompt, *, settings=None, max_tokens=1400):
+            return {
+                "ok": True,
+                "text": json.dumps({
+                    "title": "生活支援スタッフ",
+                    "job_description": "月給25万円を保証します。",
+                }, ensure_ascii=False),
+            }
+
+        job_connected = pf2_run_job_seed_assist(sample_project, sample_job, settings=connected_settings, caller=safe_job_call)
+        homepage_connected = pf2_run_homepage_seed_assist(sample_project, settings=connected_settings, caller=safe_homepage_call)
+        field_connected = pf2_run_field_assist(
+            sample_project,
+            target="job",
+            field_key="job_description",
+            current_value="",
+            user_note="生活支援を中心にする",
+            mode="ask",
+            settings=connected_settings,
+            caller=safe_field_call,
+        )
+        risky_result = pf2_run_job_seed_assist(sample_project, sample_job, settings=connected_settings, caller=risky_job_call)
+        api_diag = pf2_api_usage_diagnostics(connected_settings, {"google_indexing_enabled": False})
+        rows = [
+            {
+                "id": "fallback_without_key",
+                "label": "未設定時の下書き継続",
+                "passed": bool(fallback_result.get("ok")) and fallback_result.get("source") == "local_fallback" and not bool(fallback_result.get("used_external_api")),
+                "detail": pf2_text(fallback_result.get("fallback_reason")),
+            },
+            {
+                "id": "job_seed_connected",
+                "label": "求人下書きの接続経路",
+                "passed": bool(job_connected.get("used_external_api")) and job_connected.get("source") == "connected_assist",
+                "detail": pf2_text(job_connected.get("message")),
+            },
+            {
+                "id": "homepage_seed_connected",
+                "label": "会社ページ下書きの接続経路",
+                "passed": bool(homepage_connected.get("used_external_api")) and homepage_connected.get("source") == "connected_assist",
+                "detail": pf2_text(homepage_connected.get("message")),
+            },
+            {
+                "id": "field_assist_connected",
+                "label": "入力欄ごとの文章補助",
+                "passed": bool(field_connected.get("used_external_api")) and field_connected.get("fallback_reason") == "",
+                "detail": pf2_text(field_connected.get("message")),
+            },
+            {
+                "id": "risky_output_fallback",
+                "label": "危険なAI出力の反映停止",
+                "passed": (not bool(risky_result.get("used_external_api"))) and risky_result.get("fallback_reason") == "safety_scan" and "月給25万円" not in json.dumps(risky_result.get("seed", {}), ensure_ascii=False),
+                "detail": pf2_text(risky_result.get("message")),
+            },
+            {
+                "id": "provider_names_hidden",
+                "label": "画面上の提供元名非表示",
+                "passed": bool(api_diag.get("provider_names_hidden_in_ui")),
+                "detail": "provider_names_hidden_in_ui=true",
+            },
+        ]
+        return {
+            "passed": all(bool(row.get("passed")) for row in rows),
+            "rows": rows,
+            "real_key_present": any(bool(saved.get(key)) for key in env_keys),
+            "provider_for_smoke": pf2_available_ai_provider(connected_settings),
+            "external_api_count": api_diag.get("external_api_count"),
+            "ready_external_api_count_in_smoke": api_diag.get("ready_external_api_count"),
+            "uses_real_external_network": False,
+            "note": "This smoke uses fictional data and mocked API responses; it verifies routing and safety gates without sending data externally.",
+        }
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 def pf2_sales_ready_uat_diagnostics(settings: Optional[dict] = None, publish: Optional[dict] = None) -> dict:
@@ -2600,6 +2756,7 @@ def pf2_sales_ready_uat_diagnostics(settings: Optional[dict] = None, publish: Op
     zip_diag = pf2_sales_ready_zip_diagnostics()
     gate8 = pf2_gate8_demo_diagnostics()
     api_diag = pf2_api_usage_diagnostics(settings or {}, publish or {})
+    connected_api_diag = pf2_connected_api_activation_diagnostics(settings or {})
     route_checks = {
         "home": PF2_VIEW_ROUTES.get("home") == "/pf2",
         "jobs": PF2_VIEW_ROUTES.get("jobs") == "/pf2/jobs",
@@ -2660,6 +2817,12 @@ def pf2_sales_ready_uat_diagnostics(settings: Optional[dict] = None, publish: Op
             "detail": f"外部連携 {api_diag.get('external_api_count')}件 / ローカル生成 {api_diag.get('local_generation_count')}件",
         },
         {
+            "id": "connected_api_smoke",
+            "label": "接続AI/APIの安全スモーク",
+            "passed": connected_api_diag.get("passed") is True and connected_api_diag.get("uses_real_external_network") is False,
+            "detail": "架空データとモック応答で接続経路・安全検査・フォールバックを確認",
+        },
+        {
             "id": "privacy_media_safety",
             "label": "個人情報・媒体保証表現の公開前ブロック",
             "passed": "job_description.pii" in safety_fields and "application_method.media_claim" in safety_fields,
@@ -2681,6 +2844,7 @@ def pf2_sales_ready_uat_diagnostics(settings: Optional[dict] = None, publish: Op
         "zip": zip_diag,
         "gate8": gate8,
         "api": api_diag,
+        "connected_api": connected_api_diag,
         "safety_probe_fields": sorted(safety_fields),
     }
 
