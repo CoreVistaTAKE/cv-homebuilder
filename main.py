@@ -2719,13 +2719,31 @@ def pf2_local_data_dir() -> Path:
     return pf2_first_writable_directory(candidates)
 
 
+def pf2_local_scope_key() -> str:
+    try:
+        company_id = pf2_text(app.storage.user.get("company_id"))
+        user_id = pf2_text(app.storage.user.get("user_id"))
+        username = pf2_text(app.storage.user.get("username"))
+    except Exception:
+        company_id = ""
+        user_id = ""
+        username = ""
+    raw = f"company-{company_id or 'none'}__user-{user_id or username or 'anonymous'}"
+    safe = re.sub(r"[^a-zA-Z0-9_.-]+", "-", raw).strip(".-")
+    return safe or "anonymous"
+
+
+def pf2_local_scoped_data_dir() -> Path:
+    return pf2_local_data_dir() / "scopes" / pf2_local_scope_key()
+
+
 def pf2_local_store_path() -> Path:
     configured = pf2_text(os.getenv("PF2_LOCAL_STORE_PATH"))
     if configured:
         candidate = Path(configured)
         if pf2_can_write_directory(candidate.parent):
             return candidate
-    return pf2_local_data_dir() / "projects.json"
+    return pf2_local_scoped_data_dir() / "projects.json"
 
 
 def pf2_local_export_dir() -> Path:
@@ -2733,8 +2751,8 @@ def pf2_local_export_dir() -> Path:
     candidates: list[Path] = []
     if configured:
         candidates.append(Path(configured))
-    candidates.append(pf2_local_data_dir() / "exports")
-    candidates.append(pf2_runtime_tmp_data_dir() / "exports")
+    candidates.append(pf2_local_scoped_data_dir() / "exports")
+    candidates.append(pf2_runtime_tmp_data_dir() / "scopes" / pf2_local_scope_key() / "exports")
     return pf2_first_writable_directory(candidates)
 
 
