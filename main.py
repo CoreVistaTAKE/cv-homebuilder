@@ -10381,6 +10381,11 @@ def logout() -> None:
         navigate_to("/")
 
 
+@ui.page("/logout")
+def logout_page() -> None:
+    logout()
+
+
 def _ensure_stg_test_users__base_6212() -> tuple[bool, str]:
     if APP_ENV != "stg":
         return (False, "not stg")
