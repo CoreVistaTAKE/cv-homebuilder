@@ -31950,7 +31950,7 @@ def render_pageflowai2_live_mvp(active_view: str = "home") -> None:
                         with ui.element("div").classes("pf2-field-grid q-mt-md"):
                             _input_with_assist("職種名", pf2_text(job.get("title")), lambda e: _save_job_field("title", e.value), target="job", field_key="title", hint="例: 生活支援スタッフ")
                             _input("サービス種別", pf2_text(job.get("service_type")), lambda e: _save_job_field("service_type", e.value), hint="例: 共同生活援助")
-                            ui.select(["正社員", "契約社員", "パート・アルバイト", "業務委託", "その他"], value=pf2_text(job.get("employment_type")) or None, label="雇用形態", on_change=lambda e: _save_job_field("employment_type", e.value or "")).props("outlined dense").classes("w-full")
+                            ui.select(["正社員", "契約社員", "パート・アルバイト", "パート・アルバイト（有期）", "業務委託", "その他"], value=pf2_text(job.get("employment_type")) or None, label="雇用形態", on_change=lambda e: _save_job_field("employment_type", e.value or "")).props("outlined dense").classes("w-full")
                             _input("勤務地", pf2_text(job.get("workplace")), lambda e: _save_job_field("workplace", e.value), hint="例: 東京都...")
                             _input("就業場所の変更範囲", pf2_text(job.get("workplace_change_scope")), lambda e: _save_job_field("workplace_change_scope", e.value), hint="例: 変更範囲なし / 法人の定める事業所")
                             _input("応募条件・資格", pf2_text(job.get("qualification_note")), lambda e: _save_job_field("qualification_note", e.value), hint="例: 未経験相談可 / 資格要件", textarea=True)
