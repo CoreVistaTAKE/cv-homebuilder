@@ -2808,7 +2808,25 @@ def pf2_sales_ready_uat_diagnostics(settings: Optional[dict] = None, publish: Op
         "homepage": PF2_VIEW_ROUTES.get("homepage") == "/pf2/homepage",
         "history": PF2_VIEW_ROUTES.get("history") == "/pf2/history",
         "settings": PF2_VIEW_ROUTES.get("settings") == "/pf2/settings",
+        "admin": PF2_VIEW_ROUTES.get("admin") == PF2_ADMIN_ROUTE,
     }
+    launch_mode_policy_ok = (
+        (
+            launch_mode.get("requested_mode") == "local_fallback"
+            and launch_mode.get("active_mode") == "local_fallback"
+        )
+        or (
+            launch_mode.get("requested_mode") == "connected"
+            and launch_mode.get("active_mode") == "connected_assist"
+            and launch_mode.get("key_ready") is True
+            and connected_api_diag.get("passed") is True
+        )
+    )
+    launch_mode_detail = (
+        "接続された入力補助を安全検査後に使用"
+        if launch_mode.get("active_mode") == "connected_assist"
+        else "外部へ送らず、基本の下書きで作成を止めない"
+    )
     safety_probe_job = {
         "title": "生活支援スタッフ",
         "employment_type": "正社員",
@@ -2869,9 +2887,9 @@ def pf2_sales_ready_uat_diagnostics(settings: Optional[dict] = None, publish: Op
         },
         {
             "id": "launch_mode_policy",
-            "label": "販売初期の入力補助運用",
-            "passed": launch_mode.get("requested_mode") == "local_fallback" and launch_mode.get("active_mode") == "local_fallback",
-            "detail": "販売初期は外部へ送らず、基本の下書きで作成を止めない",
+            "label": "入力補助の運用モード",
+            "passed": launch_mode_policy_ok,
+            "detail": launch_mode_detail,
         },
         {
             "id": "privacy_media_safety",
@@ -2883,7 +2901,7 @@ def pf2_sales_ready_uat_diagnostics(settings: Optional[dict] = None, publish: Op
             "id": "routes",
             "label": "利用者が迷わない主要ページ",
             "passed": all(route_checks.values()),
-            "detail": "ホーム、求人、会社ページ、作成したファイル、設定の5ページ",
+            "detail": "ホーム、求人、会社ページ、作成したファイル、設定、ID/PASS管理の6ページ",
         },
     ]
     return {
