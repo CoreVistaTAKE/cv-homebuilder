@@ -32497,12 +32497,15 @@ def render_pageflowai2_live_mvp(active_view: str = "home") -> None:
     live_panel()
 
 
+PF2_ADMIN_ROUTE = "/pf2/admin"
+
 PF2_VIEW_ROUTES = {
     "home": "/pf2",
     "jobs": "/pf2/jobs",
     "homepage": "/pf2/homepage",
     "history": "/pf2/history",
     "settings": "/pf2/settings",
+    "admin": PF2_ADMIN_ROUTE,
 }
 
 PF2_VIEW_TITLES = {
@@ -32511,6 +32514,7 @@ PF2_VIEW_TITLES = {
     "homepage": ("会社ページを作る", "会社の紹介・事業内容・問い合わせを、スマホで読みやすく整える"),
     "history": ("作成したファイル", "作ったファイルと確認の記録を見る"),
     "settings": ("設定", "使う前の基本設定"),
+    "admin": ("ID/PASS管理", "会社と担当者のアカウントを発行・停止・再発行する"),
 }
 
 PF2_VIEW_LEADS = {
@@ -32519,12 +32523,79 @@ PF2_VIEW_LEADS = {
     "homepage": "会社の紹介文や写真を入れると、右の画面で公開時の見え方を確認できます。",
     "history": "作ったファイルや確認の記録をあとから見返せます。",
     "settings": "公開前に必要な名前や保存の設定をまとめます。外部サービスへの操作はここでは行いません。",
+    "admin": "パスワードは平文で保存しません。初期パスワードを発行し、初回ログイン後に本人が変更します。",
 }
+
+
+def render_pageflowai2_admin_console() -> None:
+    u = current_user()
+    if not u:
+        with ui.element("div").classes("pf2-panel"):
+            _pf2_section_title("管理", "ログインが必要です", "ID/PASS管理を使うにはログインしてください。")
+        return
+
+    if not can_manage_users(u):
+        with ui.element("div").classes("pf2-panel"):
+            _pf2_section_title("管理", "この画面を使える権限ではありません", "ID/PASS管理は、弊社管理者・会社管理者・サブ管理者だけが使えます。")
+            ui.label("担当者は、求人ページと会社ページの作成に集中できるよう、アカウント発行画面を表示しません。").classes("pf2-panel-note q-mt-sm")
+        return
+
+    with ui.element("div").classes("pf2-panel"):
+        _pf2_section_title("ID/PASS管理", "弊社管理ソフト", "会社、管理者、担当者、案件の紐づけをまとめて管理します。")
+        with ui.element("div").classes("pf2-dashboard-grid q-mt-md"):
+            cards = [
+                ("B会社を発行", "契約先の会社と最初のB管理者を作ります。", "business"),
+                ("担当者を発行", "サブ管理者・担当者を発行し、初回パスワード変更を必須にします。", "person_add"),
+                ("停止・再開", "退職や契約停止時は削除ではなく停止で履歴を残します。", "block"),
+                ("パスワード再発行", "忘れた場合は初期パスワードを再発行し、本人に変更してもらいます。", "key"),
+            ]
+            for title, body, icon_name in cards:
+                with ui.element("div").classes("pf2-metric"):
+                    ui.icon(icon_name).classes("text-[24px] text-blue-600")
+                    ui.label(title).classes("pf2-job-title q-mt-sm")
+                    ui.label(body).classes("pf2-job-meta q-mt-sm")
+        with ui.row().classes("q-gutter-sm q-mt-md"):
+            ui.button("管理ソフトを開く", icon="admin_panel_settings", on_click=lambda: navigate_to(TENANT_ADMIN_PAGE_PATH)).props("color=primary unelevated no-caps")
+            ui.button("自分のパスワードを変更", icon="lock_reset", on_click=lambda: navigate_to(ACCOUNT_PAGE_PATH)).props("outline no-caps")
+            if can_view_audit_logs(u):
+                ui.button("操作ログを見る", icon="fact_check", on_click=lambda: navigate_to("/audit")).props("outline no-caps")
+
+    with ui.element("div").classes("pf2-panel q-mt-md"):
+        _pf2_section_title("保存場所", "IDとPASSはどこで管理するか", "ログインIDと権限はデータベースで管理し、パスワードはハッシュ化して保存します。")
+        with ui.element("div").classes("pf2-checklist q-mt-md"):
+            rows = [
+                ("ログインID", "users テーブルで一意に管理します。会社ID、権限、停止状態と紐づきます。"),
+                ("パスワード", "平文保存しません。PBKDF2ハッシュで保存します。"),
+                ("初期パスワード", "管理者が発行し、初回ログイン後に本人変更を必須にします。"),
+                ("権限", "弊社A管理者、B会社管理者、サブ管理者、担当者で見える範囲を分けます。"),
+                ("操作ログ", "発行、停止、再発行、案件紐づけを監査ログに残します。"),
+            ]
+            for label, body in rows:
+                with ui.element("div").classes("pf2-check"):
+                    ui.label("✓").classes("pf2-check-mark")
+                    with ui.column().classes("q-gutter-xs"):
+                        ui.label(label).classes("pf2-job-title")
+                        ui.label(body).classes("pf2-job-meta")
+
+    with ui.element("div").classes("pf2-panel q-mt-md"):
+        _pf2_section_title("権限の分け方", "誰が何を管理できるか", "顧客に見せる画面を増やしすぎないため、必要な人だけに管理機能を出します。")
+        with ui.element("div").classes("pf2-dashboard-grid q-mt-md"):
+            role_rows = [
+                ("弊社A管理者", "B会社と最初のB管理者を発行。全社の操作ログと案件紐づけを確認。"),
+                ("B会社管理者", "自社のサブ管理者・担当者を発行。自社案件と担当者を管理。"),
+                ("サブ管理者", "自社の担当者を発行。日々の作成担当を増やせます。"),
+                ("担当者", "求人ページ・会社ページの作成に集中。ID/PASS管理は表示しません。"),
+            ]
+            for title, body in role_rows:
+                with ui.element("div").classes("pf2-metric"):
+                    ui.label(title).classes("pf2-job-title")
+                    ui.label(body).classes("pf2-job-meta q-mt-sm")
 
 
 def render_pageflowai2_preview_page(active_view: str = "home") -> None:
     active_view = active_view if active_view in PF2_VIEW_ROUTES else "home"
-    if not HELP_MODE and not current_user():
+    pf2_actor = current_user()
+    if not HELP_MODE and not pf2_actor:
         navigate_to("/")
         return
     inject_pageflowai2_styles()
@@ -32541,6 +32612,8 @@ def render_pageflowai2_preview_page(active_view: str = "home") -> None:
                     ("history", "作成したファイル", "history"),
                     ("settings", "設定", "settings"),
                 ]
+                if pf2_actor and can_manage_users(pf2_actor):
+                    nav_items.append(("admin_panel_settings", "ID/PASS管理", "admin"))
                 for icon_name, label, view_key in nav_items:
                     safe_icon = html.escape(re.sub(r"[^a-zA-Z0-9_]", "", icon_name))
                     safe_label = html.escape(label)
@@ -32565,9 +32638,14 @@ def render_pageflowai2_preview_page(active_view: str = "home") -> None:
                         ui.button("会社ページを作る", icon="language", on_click=lambda: navigate_to(PF2_VIEW_ROUTES["homepage"])).props("outline no-caps")
                         ui.button("作成したファイル", icon="history", on_click=lambda: navigate_to(PF2_VIEW_ROUTES["history"])).props("outline no-caps")
                         ui.button("設定", icon="settings", on_click=lambda: navigate_to(PF2_VIEW_ROUTES["settings"])).props("outline no-caps")
+                        if pf2_actor and can_manage_users(pf2_actor):
+                            ui.button("ID/PASS管理", icon="admin_panel_settings", on_click=lambda: navigate_to(PF2_VIEW_ROUTES["admin"])).props("outline no-caps")
 
                 with ui.element("div").props("id=pf2-live").classes(f"pf2-main-content pf2-content-view-{active_view}"):
-                    render_pageflowai2_live_mvp(active_view)
+                    if active_view == "admin":
+                        render_pageflowai2_admin_console()
+                    else:
+                        render_pageflowai2_live_mvp(active_view)
                 return
 
 
@@ -32594,6 +32672,11 @@ def pageflowai2_history_page():
 @ui.page("/pf2/settings", response_timeout=120.0, reconnect_timeout=120.0)
 def pageflowai2_settings_page():
     render_pageflowai2_preview_page("settings")
+
+
+@ui.page(PF2_ADMIN_ROUTE, response_timeout=120.0, reconnect_timeout=120.0)
+def pageflowai2_admin_page():
+    render_pageflowai2_preview_page("admin")
 
 
 @ui.page("/projects", response_timeout=120.0, reconnect_timeout=120.0)
