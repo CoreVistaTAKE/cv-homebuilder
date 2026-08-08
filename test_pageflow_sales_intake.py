@@ -117,6 +117,25 @@ class PageFlowSalesIntakeTest(unittest.TestCase):
         self.assertEqual(payload["consent_evidence_hash"], intake.consent_evidence_hash(payload))
         self.assertTrue(all(payload[key] is True for key in intake.REQUIRED_CONFIRMATIONS))
 
+    def test_stable_content_hash_keeps_real_consent_timestamp_separate(self):
+        normalized = self.normalized()
+        content_hash = intake.browser_application_content_hash(normalized)
+        first = intake.build_customer_core_payload(
+            normalized,
+            source_application_id="pfai_0123456789abcdef0123456789abcdef",
+            consented_at="2026-08-08T23:59:59+09:00",
+        )
+        replay = intake.build_customer_core_payload(
+            normalized,
+            source_application_id="pfai_0123456789abcdef0123456789abcdef",
+            consented_at="2026-08-09T00:00:01+09:00",
+        )
+        self.assertNotEqual(first["consent_evidence_hash"], replay["consent_evidence_hash"])
+        self.assertEqual(content_hash, intake.browser_application_content_hash(normalized))
+        changed = dict(normalized)
+        changed["request_summary"] = "同じ申込番号で変更された制作相談内容を競合として検出する。"
+        self.assertNotEqual(content_hash, intake.browser_application_content_hash(changed))
+
     def test_delivery_signature_matches_customer_core_contract(self):
         payload = self.customer_payload()
         body, headers = intake.sign_customer_core_request(payload, DELIVERY_SECRET, timestamp=123456)

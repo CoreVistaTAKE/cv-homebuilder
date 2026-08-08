@@ -44,6 +44,7 @@ def main() -> int:
     )
     payload_json = intake.canonical_json_bytes(payload).decode("utf-8")
     payload_hash = intake.sha256_hex(payload_json)
+    application_content_hash = intake.browser_application_content_hash(synthetic)
     rate_hash = intake.rate_subject_hash(
         "pageflow-postgres-rate-test-secret-20260808",
         "email",
@@ -58,22 +59,22 @@ def main() -> int:
             cur.execute(
                 """
                 INSERT INTO pageflow_sales_intake_outbox
-                  (id, payload_json, payload_sha256, consent_evidence_hash, status, next_attempt_at)
-                VALUES (%s, %s, %s, %s, 'queued', NOW())
+                  (id, payload_json, payload_sha256, application_content_sha256, consent_evidence_hash, status, next_attempt_at)
+                VALUES (%s, %s, %s, %s, %s, 'queued', NOW())
                 RETURNING id, status, attempt_count
                 """,
-                (source_id, payload_json, payload_hash, payload["consent_evidence_hash"]),
+                (source_id, payload_json, payload_hash, application_content_hash, payload["consent_evidence_hash"]),
             )
             queued = dict(cur.fetchone())
             cur.execute(
                 """
                 INSERT INTO pageflow_sales_intake_outbox
-                  (id, payload_json, payload_sha256, consent_evidence_hash, status, next_attempt_at)
-                VALUES (%s, %s, %s, %s, 'queued', NOW())
+                  (id, payload_json, payload_sha256, application_content_sha256, consent_evidence_hash, status, next_attempt_at)
+                VALUES (%s, %s, %s, %s, %s, 'queued', NOW())
                 ON CONFLICT(id) DO NOTHING
                 RETURNING id
                 """,
-                (source_id, payload_json, payload_hash, payload["consent_evidence_hash"]),
+                (source_id, payload_json, payload_hash, application_content_hash, payload["consent_evidence_hash"]),
             )
             idempotent_duplicate_inserted = cur.fetchone() is not None
             counts = []
@@ -100,7 +101,8 @@ def main() -> int:
                     updated_at = NOW()
                 WHERE id = %s
                 RETURNING id, status, attempt_count, customer_core_receipt, retention_until,
-                          payload_sha256, consent_evidence_hash, payload_json, payload_deleted_at
+                          payload_sha256, application_content_sha256, consent_evidence_hash,
+                          payload_json, payload_deleted_at
                 """,
                 ("PFAI-0123456789abcdefabcd", "2026-11-06", source_id),
             )
@@ -122,6 +124,7 @@ def main() -> int:
         "id",
         "payload_json",
         "payload_sha256",
+        "application_content_sha256",
         "consent_evidence_hash",
         "status",
         "attempt_count",
@@ -142,6 +145,7 @@ def main() -> int:
         "rate_limit_atomic": counts == [1, 2, 3, 4],
         "delivered": delivered["status"] == "delivered" and int(delivered["attempt_count"]) == 1,
         "payload_hash": delivered["payload_sha256"] == payload_hash,
+        "application_content_hash": delivered["application_content_sha256"] == application_content_hash,
         "consent_hash": delivered["consent_evidence_hash"] == payload["consent_evidence_hash"],
         "receipt": delivered["customer_core_receipt"] == "PFAI-0123456789abcdefabcd",
         "delivered_payload_minimized": delivered["payload_json"] == "{}" and delivered["payload_deleted_at"] is not None,

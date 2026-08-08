@@ -83,6 +83,7 @@ except Exception:  # pragma: no cover - NiceGUI requires Starlette in normal ope
 from pageflow_sales_intake import (
     DeliveryError as PageFlowDeliveryError,
     PublicApplicationError as PageFlowPublicApplicationError,
+    browser_application_content_hash as pageflow_browser_application_content_hash,
     build_customer_core_payload as build_pageflow_customer_core_payload,
     client_fingerprint as pageflow_client_fingerprint,
     create_challenge as create_pageflow_application_challenge,
@@ -34408,24 +34409,26 @@ def _pageflow_outbox_row(outbox_id: str) -> Optional[dict]:
     return db_fetchone("SELECT * FROM pageflow_sales_intake_outbox WHERE id = %s", (str(outbox_id),))
 
 
-def _pageflow_queue_application(payload: dict, payload_sha256: str) -> tuple[dict, bool]:
+def _pageflow_queue_application(payload: dict, payload_sha256: str, application_content_sha256: str) -> tuple[dict, bool]:
     outbox_id = str(payload.get("source_application_id") or "")
     payload_json = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     inserted = db_fetchone(
         """
         INSERT INTO pageflow_sales_intake_outbox
-          (id, payload_json, payload_sha256, consent_evidence_hash, status, next_attempt_at)
-        VALUES (%s, %s, %s, %s, 'queued', NOW())
+          (id, payload_json, payload_sha256, application_content_sha256, consent_evidence_hash, status, next_attempt_at)
+        VALUES (%s, %s, %s, %s, %s, 'queued', NOW())
         ON CONFLICT(id) DO NOTHING
         RETURNING *
         """,
-        (outbox_id, payload_json, payload_sha256, str(payload.get("consent_evidence_hash") or "")),
+        (outbox_id, payload_json, payload_sha256, application_content_sha256, str(payload.get("consent_evidence_hash") or "")),
     )
     if inserted:
         safe_log_action(None, "pageflow_sales_application_queued", json.dumps({"source_application_id": outbox_id}, ensure_ascii=False))
         return inserted, True
     existing = _pageflow_outbox_row(outbox_id)
-    if not existing or not secrets.compare_digest(str(existing.get("payload_sha256") or ""), payload_sha256):
+    if not existing or not secrets.compare_digest(
+        str(existing.get("application_content_sha256") or ""), application_content_sha256
+    ):
         raise PageFlowPublicApplicationError("同じ申込番号の内容が一致しません。画面を再読み込みしてください")
     return existing, False
 
@@ -34575,6 +34578,7 @@ async def pageflow_public_application_submit(request: Request):
             max_age_seconds=1200,
         )
         normalized = normalize_pageflow_browser_application(browser_payload)
+        application_content_sha256 = pageflow_browser_application_content_hash(normalized)
         source_application_id = pageflow_source_application_id_from_challenge(challenge)
         customer_core_payload = build_pageflow_customer_core_payload(
             normalized,
@@ -34585,7 +34589,9 @@ async def pageflow_public_application_submit(request: Request):
 
         existing = _pageflow_outbox_row(source_application_id)
         if existing:
-            if not secrets.compare_digest(str(existing.get("payload_sha256") or ""), payload_sha256):
+            if not secrets.compare_digest(
+                str(existing.get("application_content_sha256") or ""), application_content_sha256
+            ):
                 return _pageflow_application_error("同じ申込番号の内容が一致しません。画面を再読み込みしてください", 409)
             queued = existing
             inserted = False
@@ -34598,7 +34604,9 @@ async def pageflow_public_application_submit(request: Request):
             for kind, subject_hash in rate_subjects.items():
                 if _pageflow_rate_increment(subject_hash, window_started_at) > PAGEFLOW_PUBLIC_APPLICATION_RATE_LIMITS[kind]:
                     return _pageflow_application_error("送信回数が多いため、時間をおいて再度お試しください", 429)
-            queued, inserted = _pageflow_queue_application(customer_core_payload, payload_sha256)
+            queued, inserted = _pageflow_queue_application(
+                customer_core_payload, payload_sha256, application_content_sha256
+            )
 
         try:
             receipt = _pageflow_attempt_outbox_delivery(source_application_id)

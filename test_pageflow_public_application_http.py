@@ -60,10 +60,11 @@ class PageFlowPublicApplicationHttpTest(unittest.TestCase):
         def outbox_row(outbox_id):
             return state.get(outbox_id)
 
-        def queue(payload, payload_sha256):
+        def queue(payload, payload_sha256, application_content_sha256):
             row = {
                 "id": payload["source_application_id"],
                 "payload_sha256": payload_sha256,
+                "application_content_sha256": application_content_sha256,
                 "status": "queued",
             }
             state[row["id"]] = row
@@ -77,11 +78,22 @@ class PageFlowPublicApplicationHttpTest(unittest.TestCase):
                 "idempotent_replay": False,
             }
 
+        original_build = main.build_pageflow_customer_core_payload
+        consent_times = iter(("2026-08-08T23:59:59+09:00", "2026-08-09T00:00:01+09:00", "2026-08-09T00:00:02+09:00"))
+
+        def build_with_advancing_clock(normalized, *, source_application_id):
+            return original_build(
+                normalized,
+                source_application_id=source_application_id,
+                consented_at=next(consent_times),
+            )
+
         with (
             patch.object(main, "_pageflow_outbox_row", side_effect=outbox_row),
             patch.object(main, "_pageflow_rate_increment", return_value=1),
             patch.object(main, "_pageflow_queue_application", side_effect=queue),
             patch.object(main, "_pageflow_attempt_outbox_delivery", side_effect=deliver),
+            patch.object(main, "build_pageflow_customer_core_payload", side_effect=build_with_advancing_clock),
         ):
             response = self.client.post("/api/public/pageflowai/applications", json=browser_payload(token))
             self.assertEqual(response.status_code, 200, response.text)

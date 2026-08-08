@@ -37,7 +37,7 @@ PageFlowAIが顧客向けに生成するサイトの問い合わせフォーム�
 - challengeは接続fingerprintと有効時間へ結び付ける。
 - honeypot、同一origin、本文16KiB上限、IP/メールhash別rate limitを適用する。
 - 相談本文に氏名追加、病歴、診断名、連絡先、認証情報、決済情報を入力させない。
-- 同じchallengeは同じ申込番号となり、同内容は冪等、内容変更は競合拒否する。
+- 同じchallengeは同じ申込番号となる。再送照合は、初回の正確な同意時刻とは別に、入力内容・6確認・法務版だけの安定hashで行い、同内容は冪等、内容変更は競合拒否する。
 - 申込を受けても顧客、契約、請求、決済、資格情報、メール、公開を開始しない。
 - Customer Core受領後はPageFlowAI側のpayload本文を消去し、hash、同意hash、受付番号だけを残す。
 - 未送信payloadは90日でexpiredとし、worker実行時に本文を消去する。

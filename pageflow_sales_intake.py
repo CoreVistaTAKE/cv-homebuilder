@@ -205,6 +205,35 @@ def normalize_browser_application(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def browser_application_content_hash(
+    normalized: dict[str, Any],
+    *,
+    terms_version: str = TERMS_VERSION,
+    privacy_version: str = PRIVACY_VERSION,
+    tokushoho_version: str = TOKUSHOHO_VERSION,
+) -> str:
+    """Hash stable applicant intent separately from the first consent timestamp.
+
+    A browser replay of the same challenge must not become a conflict merely
+    because the server clock advanced. The first signed payload still keeps
+    the actual consent timestamp; this hash covers the user-controlled content,
+    all required confirmations, and the exact policy versions instead.
+    """
+    material = {
+        "company_name": _clean(normalized.get("company_name"), 160),
+        "contact_name": _clean(normalized.get("contact_name"), 160),
+        "contact_email": _clean(normalized.get("contact_email"), 320).lower(),
+        "project_scope": _clean(normalized.get("project_scope"), 80),
+        "request_summary": _clean(normalized.get("request_summary"), 2000),
+        "desired_launch_on": _clean(normalized.get("desired_launch_on"), 10),
+        "terms_version": _clean(terms_version, 120),
+        "privacy_version": _clean(privacy_version, 120),
+        "tokushoho_version": _clean(tokushoho_version, 120),
+        "confirmations": {key: normalized.get(key) is True for key in REQUIRED_CONFIRMATIONS},
+    }
+    return sha256_hex(canonical_json_bytes(material))
+
+
 def consent_evidence_hash(payload: dict[str, Any]) -> str:
     material = {
         "schema_version": _clean(payload.get("schema_version"), 120),
@@ -374,6 +403,7 @@ def outbox_schema_statements() -> list[str]:
           id TEXT PRIMARY KEY,
           payload_json TEXT NOT NULL,
           payload_sha256 TEXT NOT NULL,
+          application_content_sha256 TEXT NOT NULL,
           consent_evidence_hash TEXT NOT NULL,
           status TEXT NOT NULL,
           attempt_count INTEGER NOT NULL DEFAULT 0,
@@ -387,6 +417,7 @@ def outbox_schema_statements() -> list[str]:
           updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )
         """.strip(),
+        "ALTER TABLE pageflow_sales_intake_outbox ADD COLUMN IF NOT EXISTS application_content_sha256 TEXT NOT NULL DEFAULT ''",
         "CREATE INDEX IF NOT EXISTS idx_pageflow_sales_outbox_status ON pageflow_sales_intake_outbox(status, next_attempt_at, created_at)",
         """
         CREATE TABLE IF NOT EXISTS pageflow_sales_intake_rate_limits (
