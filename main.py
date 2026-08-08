@@ -114,13 +114,39 @@ if os.getenv("DYNO"):
 
 from nicegui import app, ui
 
-@app.middleware("http")
-async def _cvhb_security_headers_middleware(request, call_next):
-    response = await call_next(request)
+
+def _cvhb_https_required() -> bool:
+    """Require HTTPS in hosted environments while keeping local development usable."""
+    return bool(os.getenv("DYNO")) or _env_flag("CVHB_FORCE_HTTPS")
+
+
+def _cvhb_request_is_https(request) -> bool:
+    forwarded = str(request.headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip().lower()
+    if forwarded:
+        return forwarded == "https"
+    return str(request.url.scheme).lower() == "https"
+
+
+def _cvhb_apply_security_headers(response, *, is_https: bool):
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Content-Security-Policy", "frame-ancestors 'none'; base-uri 'self'; object-src 'none'")
+    if is_https:
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
     return response
+
+
+@app.middleware("http")
+async def _cvhb_security_headers_middleware(request, call_next):
+    is_https = _cvhb_request_is_https(request)
+    if _cvhb_https_required() and not is_https:
+        redirect_url = str(request.url.replace(scheme="https"))
+        response = Response(status_code=308, headers={"Location": redirect_url})
+        return _cvhb_apply_security_headers(response, is_https=False)
+
+    response = await call_next(request)
+    return _cvhb_apply_security_headers(response, is_https=is_https)
 
 
 # =========================
@@ -2598,20 +2624,51 @@ def pf2_validate_public_zip_bundle(zip_bytes: bytes, project: dict, *, export_ty
     }
 
 
+def pf2_build_public_zip_bytes(project: dict) -> dict:
+    """Build a customer-shaped ZIP entirely in memory, without audit/store side effects."""
+    p = normalize_project(project if isinstance(project, dict) else {})
+    settings = pf2_ensure_extension(p).get("settings")
+    settings = settings if isinstance(settings, dict) else {}
+    files = build_pageflowai2_site_files(p)
+    if settings.get("google_jobposting_enabled", True) is False:
+        files.pop(RECRUITMENT_JOBPOSTING_JSON_PATH, None)
+    if settings.get("indeed_xml_enabled", True) is False:
+        files.pop(RECRUITMENT_INDEED_FEED_PATH, None)
+    if settings.get("sitemap_robots_enabled", True) is False:
+        files.pop(SITE_SITEMAP_PATH, None)
+        files.pop(SITE_ROBOTS_PATH, None)
+
+    buffer = BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for rel, raw in files.items():
+            member = pf2_safe_export_member_path(rel)
+            if member is None:
+                continue
+            archive.writestr(
+                str(Path("site") / member).replace("\\", "/"),
+                raw if isinstance(raw, bytes) else bytes(raw or b""),
+            )
+    return {
+        "ok": True,
+        "project": p,
+        "zip_bytes": buffer.getvalue(),
+        "file_count": len(files),
+    }
+
+
 def pf2_sales_ready_zip_diagnostics() -> dict:
-    """Export all sales-ready demos and validate the final ZIP contents."""
+    """Validate sales-ready ZIPs in memory without writing exports or project history."""
     rows: list[dict] = []
     for project in pf2_sales_ready_demo_projects():
         jid = pf2_active_job_id_for_project(project)
-        homepage_export = pf2_local_export_homepage_project(project)
-        homepage_validation = pf2_validate_public_zip_bundle(homepage_export.get("zip_bytes", b""), homepage_export.get("project", project), export_type="homepage_zip_pack")
-        job_export = pf2_local_export_project(project, jid)
-        job_validation = pf2_validate_public_zip_bundle(job_export.get("zip_bytes", b""), job_export.get("project", project), export_type="zip_pack")
+        in_memory_export = pf2_build_public_zip_bytes(project)
+        homepage_validation = pf2_validate_public_zip_bundle(in_memory_export.get("zip_bytes", b""), in_memory_export.get("project", project), export_type="homepage_zip_pack")
+        job_validation = pf2_validate_public_zip_bundle(in_memory_export.get("zip_bytes", b""), in_memory_export.get("project", project), export_type="zip_pack")
         rows.append({
             "project_id": pf2_text(project.get("project_id")),
             "job_id": jid,
-            "homepage_ok": bool(homepage_export.get("ok")) and bool(homepage_validation.get("ok")),
-            "job_ok": bool(job_export.get("ok")) and bool(job_validation.get("ok")),
+            "homepage_ok": bool(in_memory_export.get("ok")) and bool(homepage_validation.get("ok")),
+            "job_ok": bool(in_memory_export.get("ok")) and bool(job_validation.get("ok")),
             "homepage_file_count": homepage_validation.get("site_file_count"),
             "job_file_count": job_validation.get("site_file_count"),
             "homepage_missing": homepage_validation.get("missing", []),
@@ -35922,7 +35979,11 @@ if __name__ in {"__main__", "__mp_main__"}:
     ui.run(
         title=f"{BUILDER_NAME} | {PRODUCT_NAME} v{CURRENT_APP_VERSION}",
         storage_secret=STORAGE_SECRET,
-        session_middleware_kwargs={"max_age": int(_env_float("CVHB_SESSION_MAX_AGE_SEC", 3600.0))},
+        session_middleware_kwargs={
+            "max_age": int(_env_float("CVHB_SESSION_MAX_AGE_SEC", 3600.0)),
+            "https_only": _cvhb_https_required() or _env_flag("CVHB_SESSION_HTTPS_ONLY"),
+            "same_site": "lax",
+        },
         reload=False,
         port=int(os.getenv("PORT", "8080")),
         show=False,
