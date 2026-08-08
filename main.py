@@ -73,6 +73,31 @@ if Response is None:  # pragma: no cover
             raise RuntimeError("Response クラスが見つかりません。まずは `pip install nicegui` を実行してください。")
 
 try:
+    from starlette.requests import Request  # type: ignore
+    from starlette.responses import HTMLResponse, JSONResponse  # type: ignore
+except Exception:  # pragma: no cover - NiceGUI requires Starlette in normal operation
+    Request = object  # type: ignore
+    HTMLResponse = Response  # type: ignore
+    JSONResponse = Response  # type: ignore
+
+from pageflow_sales_intake import (
+    DeliveryError as PageFlowDeliveryError,
+    PublicApplicationError as PageFlowPublicApplicationError,
+    build_customer_core_payload as build_pageflow_customer_core_payload,
+    client_fingerprint as pageflow_client_fingerprint,
+    create_challenge as create_pageflow_application_challenge,
+    deliver_to_customer_core as deliver_pageflow_application,
+    normalize_browser_application as normalize_pageflow_browser_application,
+    outbox_schema_statements as pageflow_outbox_schema_statements,
+    public_apply_html as pageflow_public_apply_html,
+    rate_subject_hash as pageflow_rate_subject_hash,
+    retry_delay_seconds as pageflow_retry_delay_seconds,
+    sha256_hex as pageflow_sha256_hex,
+    source_application_id_from_challenge as pageflow_source_application_id_from_challenge,
+    verify_challenge as verify_pageflow_application_challenge,
+)
+
+try:
     from google.auth.transport.requests import AuthorizedSession  # type: ignore
     from google.oauth2 import service_account as google_service_account  # type: ignore
 except Exception:
@@ -21981,6 +22006,10 @@ def render_login(root_refresh) -> None:
 
             ui.label(f"案件管理と {BUILDER_LABEL} を開きます。").classes("cvhb-auth-lead q-mb-md")
             ui.button("ログイン", on_click=do_login).props("color=primary unelevated no-caps").classes("q-mt-md w-full cvhb-primary-cta")
+            ui.button(
+                "導入相談（契約・課金は開始しません）",
+                on_click=lambda: navigate_to("/pageflowai/apply"),
+            ).props("flat no-caps").classes("q-mt-sm w-full")
 
 
 def render_first_admin_setup(root_refresh) -> None:
@@ -34287,9 +34316,371 @@ def _ensure_companies_schema() -> None:
     db_execute("UPDATE users SET display_name = username WHERE COALESCE(display_name, '') = '';")
 
 
+def _ensure_pageflow_sales_intake_schema() -> None:
+    for statement in pageflow_outbox_schema_statements():
+        db_execute(statement)
+
+
 def init_db_schema() -> None:
     _init_db_schema_v173()
     _ensure_companies_schema()
+    _ensure_pageflow_sales_intake_schema()
+
+
+PAGEFLOW_PUBLIC_APPLICATION_MAX_BODY_BYTES = 16 * 1024
+PAGEFLOW_PUBLIC_APPLICATION_RATE_WINDOW_SECONDS = 15 * 60
+PAGEFLOW_PUBLIC_APPLICATION_RATE_LIMITS = {"ip": 5, "email": 3}
+PAGEFLOW_PUBLIC_APPLICATION_MAX_DELIVERY_ATTEMPTS = 8
+
+
+def _pageflow_public_form_secret() -> str:
+    return str(os.getenv("PAGEFLOWAI_PUBLIC_FORM_CHALLENGE_SECRET") or "").strip()
+
+
+def _pageflow_delivery_enabled() -> bool:
+    return _env_flag("PAGEFLOWAI_CUSTOMER_CORE_INTAKE_DELIVERY_ENABLED")
+
+
+def _pageflow_delivery_url() -> str:
+    return str(os.getenv("PAGEFLOWAI_CUSTOMER_CORE_INTAKE_URL") or "").strip()
+
+
+def _pageflow_delivery_secret() -> str:
+    return str(os.getenv("PAGEFLOWAI_CUSTOMER_CORE_INTAKE_SECRET") or "").strip()
+
+
+def _pageflow_delivery_allowed_hosts() -> set[str]:
+    return {
+        item.strip().lower()
+        for item in str(os.getenv("PAGEFLOWAI_CUSTOMER_CORE_ALLOWED_HOSTS") or "").split(",")
+        if item.strip()
+    }
+
+
+def _pageflow_request_client(request: Request) -> tuple[str, str]:
+    forwarded = str(request.headers.get("x-forwarded-for") or "").split(",", 1)[0].strip()
+    peer = ""
+    try:
+        peer = str(request.client.host or "") if request.client else ""
+    except Exception:
+        peer = ""
+    ip_address = forwarded if (os.getenv("DYNO") and forwarded) else peer
+    return ip_address[:120], str(request.headers.get("user-agent") or "")[:300]
+
+
+def _pageflow_same_origin(request: Request) -> bool:
+    origin = str(request.headers.get("origin") or "").strip()
+    if not origin:
+        return True
+    try:
+        origin_host = str(urlparse(origin).netloc or "").lower()
+        request_host = str(request.headers.get("host") or "").lower()
+        return bool(origin_host and request_host and secrets.compare_digest(origin_host, request_host))
+    except Exception:
+        return False
+
+
+def _pageflow_application_error(message: str, status_code: int = 400) -> JSONResponse:
+    return JSONResponse(
+        {"ok": False, "message": str(message or "受付できませんでした")[:240]},
+        status_code=int(status_code),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+def _pageflow_rate_increment(subject_hash: str, window_started_at: int) -> int:
+    row = db_fetchone(
+        """
+        INSERT INTO pageflow_sales_intake_rate_limits
+          (subject_hash, window_started_at, request_count, updated_at)
+        VALUES (%s, %s, 1, NOW())
+        ON CONFLICT(subject_hash, window_started_at)
+        DO UPDATE SET request_count = pageflow_sales_intake_rate_limits.request_count + 1,
+                      updated_at = NOW()
+        RETURNING request_count
+        """,
+        (str(subject_hash), int(window_started_at)),
+    )
+    return int((row or {}).get("request_count") or 0)
+
+
+def _pageflow_outbox_row(outbox_id: str) -> Optional[dict]:
+    return db_fetchone("SELECT * FROM pageflow_sales_intake_outbox WHERE id = %s", (str(outbox_id),))
+
+
+def _pageflow_queue_application(payload: dict, payload_sha256: str) -> tuple[dict, bool]:
+    outbox_id = str(payload.get("source_application_id") or "")
+    payload_json = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    inserted = db_fetchone(
+        """
+        INSERT INTO pageflow_sales_intake_outbox
+          (id, payload_json, payload_sha256, consent_evidence_hash, status, next_attempt_at)
+        VALUES (%s, %s, %s, %s, 'queued', NOW())
+        ON CONFLICT(id) DO NOTHING
+        RETURNING *
+        """,
+        (outbox_id, payload_json, payload_sha256, str(payload.get("consent_evidence_hash") or "")),
+    )
+    if inserted:
+        safe_log_action(None, "pageflow_sales_application_queued", json.dumps({"source_application_id": outbox_id}, ensure_ascii=False))
+        return inserted, True
+    existing = _pageflow_outbox_row(outbox_id)
+    if not existing or not secrets.compare_digest(str(existing.get("payload_sha256") or ""), payload_sha256):
+        raise PageFlowPublicApplicationError("同じ申込番号の内容が一致しません。画面を再読み込みしてください")
+    return existing, False
+
+
+def _pageflow_queue_reference(outbox_id: str) -> str:
+    return f"PFAI-Q-{pageflow_sha256_hex(str(outbox_id))[:16].upper()}"
+
+
+def _pageflow_attempt_outbox_delivery(outbox_id: str) -> dict:
+    row = _pageflow_outbox_row(outbox_id)
+    if not row:
+        raise PageFlowDeliveryError("outbox_missing")
+    if str(row.get("status") or "") == "delivered" and str(row.get("customer_core_receipt") or ""):
+        return {
+            "receipt_code": str(row.get("customer_core_receipt") or ""),
+            "status": "received_for_review",
+            "retention_until": str(row.get("retention_until") or ""),
+            "idempotent_replay": True,
+        }
+    if str(row.get("status") or "") == "expired" or row.get("payload_deleted_at"):
+        raise PageFlowDeliveryError("outbox_expired")
+    if not _pageflow_delivery_enabled():
+        raise PageFlowDeliveryError("delivery_disabled")
+    try:
+        payload = json.loads(str(row.get("payload_json") or "{}"))
+        receipt = deliver_pageflow_application(
+            _pageflow_delivery_url(),
+            _pageflow_delivery_secret(),
+            payload,
+            timeout_seconds=max(2.0, min(20.0, _env_float("PAGEFLOWAI_CUSTOMER_CORE_TIMEOUT_SECONDS", 8.0))),
+            allow_local_http=(not bool(os.getenv("DYNO"))) and _env_flag("PAGEFLOWAI_ALLOW_LOCAL_HTTP_INTAKE"),
+            allowed_hosts=_pageflow_delivery_allowed_hosts(),
+        )
+    except PageFlowDeliveryError as error:
+        attempt = int(row.get("attempt_count") or 0) + 1
+        delay = pageflow_retry_delay_seconds(attempt)
+        if attempt >= PAGEFLOW_PUBLIC_APPLICATION_MAX_DELIVERY_ATTEMPTS:
+            db_execute(
+                """
+                UPDATE pageflow_sales_intake_outbox
+                SET status = 'manual_review', attempt_count = %s, next_attempt_at = NULL,
+                    last_error_code = %s, updated_at = NOW()
+                WHERE id = %s
+                """,
+                (attempt, error.code, str(outbox_id)),
+            )
+            safe_log_action(None, "pageflow_sales_application_manual_review", json.dumps({"source_application_id": str(outbox_id), "attempt_count": attempt, "error_code": error.code}, ensure_ascii=False))
+        else:
+            db_execute(
+                """
+                UPDATE pageflow_sales_intake_outbox
+                SET status = 'retry_wait', attempt_count = %s,
+                    next_attempt_at = NOW() + (%s * INTERVAL '1 second'),
+                    last_error_code = %s, updated_at = NOW()
+                WHERE id = %s
+                """,
+                (attempt, delay, error.code, str(outbox_id)),
+            )
+        raise
+    except PageFlowPublicApplicationError as error:
+        db_execute(
+            """
+            UPDATE pageflow_sales_intake_outbox
+            SET status = 'configuration_hold', last_error_code = 'configuration_hold', updated_at = NOW()
+            WHERE id = %s
+            """,
+            (str(outbox_id),),
+        )
+        raise PageFlowDeliveryError("configuration_hold") from error
+
+    db_execute(
+        """
+        UPDATE pageflow_sales_intake_outbox
+        SET status = 'delivered', attempt_count = attempt_count + 1,
+            next_attempt_at = NULL, last_error_code = '', customer_core_receipt = %s,
+            retention_until = %s, payload_json = '{}', payload_deleted_at = NOW(),
+            updated_at = NOW()
+        WHERE id = %s
+        """,
+        (receipt["receipt_code"], receipt.get("retention_until", ""), str(outbox_id)),
+    )
+    safe_log_action(None, "pageflow_sales_application_delivered", json.dumps({"source_application_id": str(outbox_id), "receipt_code": receipt["receipt_code"]}, ensure_ascii=False))
+    return receipt
+
+
+@app.get("/api/public/pageflowai/application-challenge")
+def pageflow_public_application_challenge(request: Request):
+    try:
+        ip_address, user_agent = _pageflow_request_client(request)
+        secret = _pageflow_public_form_secret()
+        fingerprint = pageflow_client_fingerprint(secret, ip_address, user_agent)
+        challenge = create_pageflow_application_challenge(secret, fingerprint)
+        return JSONResponse(
+            {"ok": True, "challenge_token": challenge, "expires_in_seconds": 1200},
+            headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+        )
+    except PageFlowPublicApplicationError:
+        return _pageflow_application_error("導入相談は現在準備中です", 503)
+
+
+@app.get("/pageflowai/apply")
+def pageflow_public_application_page(request: Request):
+    try:
+        ip_address, user_agent = _pageflow_request_client(request)
+        secret = _pageflow_public_form_secret()
+        fingerprint = pageflow_client_fingerprint(secret, ip_address, user_agent)
+        challenge = create_pageflow_application_challenge(secret, fingerprint)
+        page = pageflow_public_apply_html(
+            challenge,
+            terms_url=str(os.getenv("PAGEFLOWAI_TERMS_URL") or "https://www.corevista-japan.com/terms.html"),
+            privacy_url=str(os.getenv("PAGEFLOWAI_PRIVACY_URL") or "https://www.corevista-japan.com/privacy.html"),
+            commerce_url=str(os.getenv("PAGEFLOWAI_COMMERCE_URL") or "https://www.corevista-japan.com/commerce.html"),
+        )
+        return HTMLResponse(page, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
+    except PageFlowPublicApplicationError:
+        return HTMLResponse(
+            "<!doctype html><html lang='ja'><meta charset='utf-8'><title>準備中</title><p>PageFlowAI導入相談は現在準備中です。</p></html>",
+            status_code=503,
+            headers={"Cache-Control": "no-store"},
+        )
+
+
+@app.post("/api/public/pageflowai/applications")
+async def pageflow_public_application_submit(request: Request):
+    try:
+        if not _pageflow_same_origin(request):
+            return _pageflow_application_error("公開フォームを再読み込みしてください", 403)
+        raw = await request.body()
+        if not raw or len(raw) > PAGEFLOW_PUBLIC_APPLICATION_MAX_BODY_BYTES:
+            return _pageflow_application_error("入力内容のサイズを確認してください", 413 if raw else 400)
+        try:
+            browser_payload = json.loads(raw.decode("utf-8"))
+        except Exception:
+            return _pageflow_application_error("入力内容を確認してください", 400)
+
+        ip_address, user_agent = _pageflow_request_client(request)
+        form_secret = _pageflow_public_form_secret()
+        fingerprint = pageflow_client_fingerprint(form_secret, ip_address, user_agent)
+        min_age = _env_int("PAGEFLOWAI_PUBLIC_FORM_MIN_SECONDS", 2)
+        if os.getenv("DYNO"):
+            min_age = max(2, min_age)
+        challenge = verify_pageflow_application_challenge(
+            str(browser_payload.get("challenge_token") or ""),
+            form_secret,
+            fingerprint,
+            min_age_seconds=max(0, min_age),
+            max_age_seconds=1200,
+        )
+        normalized = normalize_pageflow_browser_application(browser_payload)
+        source_application_id = pageflow_source_application_id_from_challenge(challenge)
+        customer_core_payload = build_pageflow_customer_core_payload(
+            normalized,
+            source_application_id=source_application_id,
+        )
+        payload_json = json.dumps(customer_core_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        payload_sha256 = pageflow_sha256_hex(payload_json)
+
+        existing = _pageflow_outbox_row(source_application_id)
+        if existing:
+            if not secrets.compare_digest(str(existing.get("payload_sha256") or ""), payload_sha256):
+                return _pageflow_application_error("同じ申込番号の内容が一致しません。画面を再読み込みしてください", 409)
+            queued = existing
+            inserted = False
+        else:
+            window_started_at = int(time.time()) // PAGEFLOW_PUBLIC_APPLICATION_RATE_WINDOW_SECONDS * PAGEFLOW_PUBLIC_APPLICATION_RATE_WINDOW_SECONDS
+            rate_subjects = {
+                "ip": pageflow_rate_subject_hash(form_secret, "ip", ip_address),
+                "email": pageflow_rate_subject_hash(form_secret, "email", normalized["contact_email"]),
+            }
+            for kind, subject_hash in rate_subjects.items():
+                if _pageflow_rate_increment(subject_hash, window_started_at) > PAGEFLOW_PUBLIC_APPLICATION_RATE_LIMITS[kind]:
+                    return _pageflow_application_error("送信回数が多いため、時間をおいて再度お試しください", 429)
+            queued, inserted = _pageflow_queue_application(customer_core_payload, payload_sha256)
+
+        try:
+            receipt = _pageflow_attempt_outbox_delivery(source_application_id)
+            return JSONResponse(
+                {
+                    "ok": True,
+                    "receipt_code": receipt["receipt_code"],
+                    "status": receipt["status"],
+                    "retention_until": receipt.get("retention_until", ""),
+                    "idempotent_replay": (not inserted) or receipt.get("idempotent_replay") is True,
+                    "customer_created": False,
+                    "contract_started": False,
+                    "payment_started": False,
+                    "credential_issued": False,
+                    "email_sent": False,
+                    "publication_started": False,
+                },
+                headers={"Cache-Control": "no-store"},
+            )
+        except PageFlowDeliveryError:
+            return JSONResponse(
+                {
+                    "ok": True,
+                    "status": str((queued or {}).get("status") or "queued"),
+                    "queue_reference": _pageflow_queue_reference(source_application_id),
+                    "delivery_pending": True,
+                    "customer_created": False,
+                    "contract_started": False,
+                    "payment_started": False,
+                    "credential_issued": False,
+                    "email_sent": False,
+                    "publication_started": False,
+                },
+                status_code=202,
+                headers={"Cache-Control": "no-store", "Retry-After": "60"},
+            )
+    except PageFlowPublicApplicationError as error:
+        return _pageflow_application_error(str(error), 400)
+    except Exception as error:
+        print(f"[pageflow_sales_intake] submit failed: {sanitize_error_text(type(error).__name__)}", flush=True)
+        return _pageflow_application_error("現在受付できません。時間をおいて再度お試しください", 503)
+
+
+@app.post("/api/internal/pageflowai/application-outbox/drain")
+def pageflow_application_outbox_drain(request: Request):
+    expected = str(os.getenv("PAGEFLOWAI_INTAKE_WORKER_TOKEN") or "").strip()
+    supplied = str(request.headers.get("x-pageflowai-worker-token") or "").strip()
+    if len(expected) < 32 or len(supplied) < 32 or not secrets.compare_digest(expected, supplied):
+        return _pageflow_application_error("権限がありません", 403)
+    if not _pageflow_delivery_enabled():
+        return _pageflow_application_error("Customer Core連携は停止中です", 503)
+    db_execute(
+        """
+        UPDATE pageflow_sales_intake_outbox
+        SET status = 'expired', payload_json = '{}', payload_deleted_at = NOW(),
+            next_attempt_at = NULL, last_error_code = 'retention_expired', updated_at = NOW()
+        WHERE status NOT IN ('delivered', 'expired')
+          AND purge_after <= NOW()
+        """
+    )
+    rows = db_fetchall(
+        """
+        SELECT id FROM pageflow_sales_intake_outbox
+        WHERE status IN ('queued', 'retry_wait')
+          AND (next_attempt_at IS NULL OR next_attempt_at <= NOW())
+          AND purge_after > NOW()
+        ORDER BY created_at ASC
+        LIMIT 10
+        """
+    )
+    delivered = 0
+    deferred = 0
+    for row in rows:
+        try:
+            _pageflow_attempt_outbox_delivery(str(row.get("id") or ""))
+            delivered += 1
+        except PageFlowDeliveryError:
+            deferred += 1
+    return JSONResponse(
+        {"ok": True, "selected": len(rows), "delivered": delivered, "deferred": deferred},
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 def create_company(company_name: str, company_code: str = "", *, actor: Optional[User] = None) -> dict:
