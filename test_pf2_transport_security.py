@@ -17,6 +17,13 @@ class _Headers(dict):
 
 
 class TransportSecurityTest(unittest.TestCase):
+    def test_direct_runtime_dependencies_are_pinned(self):
+        requirements = os.path.join(os.path.dirname(__file__), "requirements.txt")
+        with open(requirements, encoding="utf-8") as handle:
+            entries = [line.strip() for line in handle if line.strip() and not line.startswith("#")]
+        self.assertEqual(len(entries), 6)
+        self.assertTrue(all("==" in entry for entry in entries))
+
     def test_https_is_required_on_heroku(self):
         with patch.dict(os.environ, {"DYNO": "web.1"}, clear=False):
             self.assertTrue(main._cvhb_https_required())
