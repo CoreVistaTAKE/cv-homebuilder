@@ -56,15 +56,17 @@ function Invoke-HerokuJson([string[]]$Arguments) {
 function Get-AppState([string]$App) {
     $release = Invoke-HerokuJson @('releases:info', '--json', '-a', $App)
     $dynos = @(Invoke-HerokuJson @('ps', '--json', '-a', $App))
-    $info = Invoke-HerokuJson @('apps:info', '--json', '-a', $App)
+    $domains = @(Invoke-HerokuJson @('domains', '--json', '-a', $App))
     $web = @($dynos | Where-Object { $_.type -eq 'web' })
+    $herokuDomain = $domains | Where-Object { $_.kind -eq 'heroku' -and $_.status -eq 'succeeded' } | Select-Object -First 1
+    if ($null -eq $herokuDomain -or -not $herokuDomain.hostname) { throw "Heroku domain is unavailable for $App" }
     [pscustomobject]@{
         app = $App
         release = [int]$release.version
         description = [string]$release.description
         release_status = [string]$release.status
         web_up = @($web | Where-Object { $_.state -eq 'up' }).Count -gt 0
-        web_url = [string]$info.web_url
+        web_url = "https://$([string]$herokuDomain.hostname)/"
     }
 }
 
