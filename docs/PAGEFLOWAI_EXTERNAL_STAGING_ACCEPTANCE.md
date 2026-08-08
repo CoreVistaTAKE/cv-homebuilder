@@ -83,4 +83,3 @@ Dry-runはHeroku、Cloudflare、productionを変更しない。
 - 正式な法務・販売運用決裁
 - 決済、mail、導入、継続課金、解約
 - production transport P0解消とproduction受入
-
